@@ -7,6 +7,7 @@ from pathlib import Path
 
 DEFAULT_CONFIG = {
     "followed_dynamic_types": ["DYNAMIC_TYPE_AV", "DYNAMIC_TYPE_DRAW"],
+    "video_duration_filter": "all",
     "check_interval_minutes": 1,
     "followed_mids": [],
     "close_behavior": "tray",
@@ -16,6 +17,7 @@ DEFAULT_CONFIG = {
     "sound_files": [],
 }
 VALID_DYNAMIC_TYPES = frozenset({"DYNAMIC_TYPE_AV", "DYNAMIC_TYPE_DRAW", "DYNAMIC_TYPE_FORWARD"})
+VALID_VIDEO_DURATION_FILTERS = frozenset({"all", "long", "short"})
 VALID_SOUND_MODES = frozenset({"system", "wav"})
 VALID_SYSTEM_SOUNDS = frozenset({"asterisk", "exclamation", "question", "hand"})
 MIN_INTERVAL_MINUTES = 1
@@ -51,6 +53,12 @@ def normalise_config(config) -> dict:
         if isinstance(item, str) and item in VALID_DYNAMIC_TYPES and item not in types:
             types.append(item)
     merged["followed_dynamic_types"] = types or list(DEFAULT_CONFIG["followed_dynamic_types"])
+    duration_filter = merged.get("video_duration_filter")
+    merged["video_duration_filter"] = (
+        duration_filter
+        if isinstance(duration_filter, str) and duration_filter in VALID_VIDEO_DURATION_FILTERS
+        else "all"
+    )
     try:
         interval = int(merged.get("check_interval_minutes", 1))
     except (TypeError, ValueError):

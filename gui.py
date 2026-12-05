@@ -1,7 +1,11 @@
 """PySide6 desktop interface for Bilibili followed-dynamics monitoring."""
 
+from collections import Counter
+import json
+import ntpath
 import queue
 import random
+import re
 import sys
 import threading
 import time
@@ -12,8 +16,8 @@ except ImportError:
     winsound = None
 from pathlib import Path
 
-from PySide6.QtCore import QTimer, Qt, QUrl
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QTimer, Qt, QUrl
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QImageReader, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
@@ -29,7 +33,11 @@ from bilibili_followed_dynamics import (
 from dynamic_monitor import format_dynamic_result
 from config_store import normalise_sound_files
 from startup_manager import is_startup_enabled, set_startup_enabled
+from uapi_bilibili_videoinfo import get_video_info
+from video_cover import fetch_cover
 
+
+APP_VERSION = "1.3"
 
 SYSTEM_SOUND_LABELS = {
     "asterisk": "默认提示音",
@@ -65,16 +73,17 @@ QPushButton:hover { background: #f1f5f9; border-color: #94a3b8; }
 QPushButton:pressed { background: #e2e8f0; }
 QPushButton#primaryButton { color: #ffffff; background: #2563eb; border-color: #2563eb; font-weight: 600; }
 QPushButton#primaryButton:hover { background: #1d4ed8; }
-QPushButton#navButton { text-align: left; border: none; background: transparent; padding: 10px 14px; }
+QPushButton#navButton { text-align: left; border: 1px solid transparent; background: transparent; padding: 9px 13px; outline: none; }
 QPushButton#navButton:checked { color: #1d4ed8; background: #dbeafe; font-weight: 600; }
+QPushButton#navButton:focus { border-color: #2563eb; }
 QLineEdit, QComboBox, QSpinBox { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 6px; padding: 6px 8px; min-height: 18px; }
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: #2563eb; }
 QListWidget, QPlainTextEdit, QScrollArea { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; }
 QListWidget { outline: none; padding: 4px; }
 QListWidget::item { padding: 9px 8px; border-radius: 6px; }
 QListWidget::item:hover { background: #f1f5f9; }
-QGroupBox { font-weight: 600; margin-top: 10px; padding: 18px 12px 12px; }
-QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 5px; }
+QGroupBox#settingsGroup { font-weight: 600; margin-top: 1ex; padding: 18px 12px 12px; }
+QGroupBox#settingsGroup::title { subcontrol-origin: margin; subcontrol-position: top left; left: 12px; padding: 0 5px; background: #ffffff; }
 QCheckBox { spacing: 8px; }
 QLabel#muted { color: #64748b; }
 QLabel#pageTitle { font-size: 16pt; font-weight: 700; color: #0f172a; }
@@ -84,6 +93,32 @@ QPushButton#linkButton { color: #2563eb; background: transparent; border: none; 
 QPushButton#linkButton:hover { color: #1d4ed8; }
 QFrame#dynamicCard { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; }
 """
+
+
+class VideoCoverLabel(QLabel):
+    def __init__(self):
+        super().__init__("暂无封面")
+        self.original_pixmap = None
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+
+    def set_image(self, image):
+        self.original_pixmap = QPixmap.fromImage(image)
+        self.update_pixmap()
+
+    def clear_image(self):
+        self.original_pixmap = None
+        self.clear()
+        self.setText("暂无封面")
+
+    def update_pixmap(self):
+        if self.original_pixmap is not None:
+            self.setPixmap(self.original_pixmap.scaled(
+                self.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.update_pixmap()
 
 
 class DynamicCard(QFrame):
@@ -117,7 +152,7 @@ class BilibiliMonitorApp(QMainWindow):
     def __init__(self, startup=False):
         super().__init__()
         self.startup_requested = startup
-        self.setWindowTitle("Bilibili 关注动态监控")
+        self.setWindowTitle(f"Bilibili 关注动态监控 v{APP_VERSION}")
         self.setWindowIcon(QIcon(str(resource_path("app.ico"))))
         self.resize(1180, 780)
         self.setMinimumSize(960, 660)
@@ -141,6 +176,10 @@ class BilibiliMonitorApp(QMainWindow):
         self.tray_normal_icon = self.windowIcon()
         self.tray_alert_icon = self._make_alert_icon()
         self.flash_alert = False
+        self.video_busy = False
+        self.cover_data = None
+        self.cover_format = None
+        self.video_title = ""
 
         self.saved_startup_enabled = is_startup_enabled()
         self.close_behavior_value = self.config.get("close_behavior") == "tray"
@@ -153,8 +192,18 @@ class BilibiliMonitorApp(QMainWindow):
         self.event_timer.start(100)
         self.flash_timer = QTimer(self)
         self.flash_timer.timeout.connect(self._flash_tray_icon)
+        self.saved_feedback_timer = QTimer(self)
+        self.saved_feedback_timer.setSingleShot(True)
+        self.saved_feedback_timer.setInterval(3000)
+        self.saved_feedback_timer.timeout.connect(self.update_settings_feedback)
+        self.sound_status_timer = QTimer(self)
+        self.sound_status_timer.setInterval(2000)
+        self.sound_status_timer.timeout.connect(self.refresh_visible_sound_status)
 
         self.build_ui()
+        self.saved_settings = self.settings_snapshot(self.config)
+        self.update_settings_feedback()
+        self.sound_status_timer.start()
         QTimer.singleShot(500, self.start_login)
 
     def _make_alert_icon(self):
@@ -183,7 +232,7 @@ class BilibiliMonitorApp(QMainWindow):
         self.account_label = QLabel("账号：未登录")
         self.account_label.setObjectName("accountLabel")
         account_area.addWidget(self.account_label)
-        subtitle = QLabel("Bilibili 关注动态监控")
+        subtitle = QLabel(f"Bilibili 关注动态监控 v{APP_VERSION}")
         subtitle.setObjectName("muted")
         account_area.addWidget(subtitle)
         header_layout.addLayout(account_area)
@@ -214,7 +263,7 @@ class BilibiliMonitorApp(QMainWindow):
         nav_caption.setObjectName("muted")
         nav_layout.addWidget(nav_caption)
         self.nav_buttons = []
-        for title, index in (("动态", 0), ("设置", 1), ("运行日志", 2)):
+        for title, index in (("动态", 0), ("设置", 1), ("运行日志", 2), ("视频查询", 3)):
             button = QPushButton(title)
             button.setObjectName("navButton")
             button.setCheckable(True)
@@ -228,7 +277,10 @@ class BilibiliMonitorApp(QMainWindow):
         body.addWidget(self.pages, 1)
         self.pages.addWidget(self.build_dynamic_page())
         self.pages.addWidget(self.build_settings_page())
+        # Measure restored rows after the page inherits the window's styles.
+        self.add_sound_files(self.config.get("sound_files", []), allow_duplicates=True)
         self.pages.addWidget(self.build_log_page())
+        self.pages.addWidget(self.build_video_page())
         self.switch_page(0)
 
         footer = QFrame()
@@ -344,6 +396,7 @@ class BilibiliMonitorApp(QMainWindow):
         layout.addWidget(title)
         settings_scroll = QScrollArea()
         settings_scroll.setWidgetResizable(True)
+        settings_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         settings_content = QWidget()
         settings_layout = QVBoxLayout(settings_content)
         settings_layout.setContentsMargins(0, 0, 8, 0)
@@ -369,14 +422,21 @@ class BilibiliMonitorApp(QMainWindow):
             type_area.addWidget(check)
         type_area.addStretch()
         form.addLayout(type_area, 1, 1)
-        form.addWidget(QLabel("关闭窗口"), 2, 0)
+        form.addWidget(QLabel("视频时长"), 2, 0)
+        self.duration_combo = QComboBox()
+        for label, key in (("全部视频", "all"), ("仅长视频（> 3分30秒）", "long"), ("仅短视频（≤ 3分30秒）", "short")):
+            self.duration_combo.addItem(label, key)
+        self.duration_combo.setCurrentIndex(self.duration_combo.findData(self.config.get("video_duration_filter", "all")))
+        self.duration_combo.setToolTip("仅筛选原创视频；转发和图文不受影响。时长未知的视频仍推送。")
+        form.addWidget(self.duration_combo, 2, 1)
+        form.addWidget(QLabel("关闭窗口"), 3, 0)
         self.close_combo = QComboBox()
         self.close_combo.addItems(("隐藏到系统托盘", "直接退出"))
         self.close_combo.setCurrentIndex(0 if self.close_behavior_value else 1)
-        form.addWidget(self.close_combo, 2, 1)
+        form.addWidget(self.close_combo, 3, 1)
         self.startup_check = QCheckBox("登录 Windows 后自动启动并隐藏到系统托盘")
         self.startup_check.setChecked(self.saved_startup_enabled)
-        form.addWidget(self.startup_check, 3, 0, 1, 2)
+        form.addWidget(self.startup_check, 4, 0, 1, 2)
         settings_layout.addWidget(group)
 
         sound_group = QGroupBox("声音提示")
@@ -404,26 +464,39 @@ class BilibiliMonitorApp(QMainWindow):
         self.sound_file_list.setMinimumHeight(100)
         self.sound_file_list.setMaximumHeight(150)
         self.sound_file_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.sound_file_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.sound_browse_button = QPushButton("添加提示音")
         self.sound_browse_button.clicked.connect(self.select_sound_files)
         sound_layout.addWidget(QLabel("WAV 文件"), 3, 0)
-        sound_layout.addWidget(self.sound_file_list, 3, 1, 1, 2)
-        sound_layout.addWidget(self.sound_browse_button, 4, 1)
+        self.sound_count_label = QLabel()
+        self.sound_count_label.setObjectName("muted")
+        sound_layout.addWidget(self.sound_count_label, 3, 1, 1, 2)
+        sound_layout.addWidget(self.sound_file_list, 4, 1, 1, 2)
+        sound_layout.addWidget(self.sound_browse_button, 5, 1)
         self.random_sound_test_button = QPushButton("随机播放")
         self.random_sound_test_button.clicked.connect(self.test_random_sound)
-        sound_layout.addWidget(self.random_sound_test_button, 4, 2)
+        sound_layout.addWidget(self.random_sound_test_button, 5, 2)
         sound_note = QLabel("每轮随机播放一个，可连续重复；文件失效或播放失败时使用默认提示音。仅记录原路径，请保留原文件。")
         sound_note.setWordWrap(True)
         sound_note.setObjectName("muted")
-        sound_layout.addWidget(sound_note, 5, 0, 1, 3)
+        sound_layout.addWidget(sound_note, 6, 0, 1, 3)
         settings_layout.addWidget(sound_group)
         settings_layout.addStretch()
-        self.add_sound_files(self.config.get("sound_files", []))
-
         save_button = QPushButton("保存设置")
         save_button.setObjectName("primaryButton")
-        save_button.clicked.connect(self.save_settings)
-        layout.addWidget(save_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        save_button.clicked.connect(lambda: self.save_settings())
+        save_row = QHBoxLayout()
+        save_row.addWidget(save_button)
+        self.save_feedback_label = QLabel()
+        self.save_feedback_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.save_feedback_label.setWordWrap(True)
+        save_row.addWidget(self.save_feedback_label, 1)
+        layout.addLayout(save_row)
+        self.interval_spin.valueChanged.connect(self.update_settings_feedback)
+        for check in (*self.type_checks.values(), self.startup_check, self.sound_enabled_check):
+            check.toggled.connect(self.update_settings_feedback)
+        for combo in (self.duration_combo, self.close_combo, self.sound_mode_combo, self.system_sound_combo):
+            combo.currentIndexChanged.connect(self.update_settings_feedback)
         self.update_sound_controls()
         return page
 
@@ -439,8 +512,202 @@ class BilibiliMonitorApp(QMainWindow):
         layout.addWidget(self.log_text)
         return page
 
+    def build_video_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(22, 20, 22, 16)
+        title = QLabel("视频查询")
+        title.setObjectName("pageTitle")
+        layout.addWidget(title)
+        controls = QHBoxLayout()
+        self.video_input = QLineEdit()
+        self.video_input.setPlaceholderText("输入 BV 号或纯数字 AV 号")
+        self.video_input.returnPressed.connect(self.start_video_query)
+        controls.addWidget(self.video_input, 1)
+        self.video_query_button = QPushButton("查询")
+        self.video_query_button.clicked.connect(self.start_video_query)
+        controls.addWidget(self.video_query_button)
+        self.cover_save_button = QPushButton("下载封面")
+        self.cover_save_button.setEnabled(False)
+        self.cover_save_button.clicked.connect(self.save_video_cover)
+        controls.addWidget(self.cover_save_button)
+        layout.addLayout(controls)
+        self.video_status = QLabel("")
+        self.video_status.setWordWrap(True)
+        layout.addWidget(self.video_status)
+        self.video_result = QWidget()
+        content_layout = QHBoxLayout(self.video_result)
+        content_layout.setContentsMargins(0, 8, 0, 0)
+        content_layout.setSpacing(0)
+        self.cover_label = VideoCoverLabel()
+        content_layout.addWidget(self.cover_label, 2)
+        self.video_scroll = QScrollArea()
+        self.video_scroll.setWidgetResizable(True)
+        self.video_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.video_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.video_scroll.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        self.video_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        info_widget = QWidget()
+        info_layout = QVBoxLayout(info_widget)
+        info_layout.setContentsMargins(20, 0, 8, 0)
+        info_layout.setSpacing(16)
+        details = QGridLayout()
+        details.setHorizontalSpacing(14)
+        details.setVerticalSpacing(12)
+        self.video_fields = {}
+        for row, (key, label) in enumerate((("owner", "UP 主"), ("published", "发布时间"),
+                                             ("duration", "时长"), ("views", "播放量"))):
+            caption = QLabel(label)
+            caption.setObjectName("muted")
+            value = QLabel("暂无")
+            value.setTextFormat(Qt.TextFormat.PlainText)
+            value.setWordWrap(True)
+            value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            details.addWidget(caption, row, 0, alignment=Qt.AlignmentFlag.AlignTop)
+            details.addWidget(value, row, 1)
+            self.video_fields[key] = value
+        details.setColumnStretch(1, 1)
+        info_layout.addLayout(details)
+        description_title = QLabel("简介")
+        description_title.setStyleSheet("font-weight: 600;")
+        info_layout.addWidget(description_title)
+        self.video_description = QLabel("暂无")
+        self.video_description.setTextFormat(Qt.TextFormat.PlainText)
+        self.video_description.setWordWrap(True)
+        self.video_description.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        info_layout.addWidget(self.video_description)
+        self.video_pages_section = QWidget()
+        self.video_pages_layout = QVBoxLayout(self.video_pages_section)
+        self.video_pages_layout.setContentsMargins(0, 0, 0, 0)
+        self.video_pages_layout.setSpacing(8)
+        self.video_pages_section.hide()
+        info_layout.addWidget(self.video_pages_section)
+        info_layout.addStretch()
+        self.video_scroll.setWidget(info_widget)
+        self.video_scroll.viewport().setAutoFillBackground(False)
+        info_widget.setAutoFillBackground(False)
+        content_layout.addWidget(self.video_scroll, 1)
+        layout.addWidget(self.video_result, 1)
+        return page
+
+    def start_video_query(self):
+        if self.video_busy or self.closed:
+            return
+        value = self.video_input.text().strip()
+        if not value or not (re.fullmatch(r"[0-9]+", value) or re.fullmatch(r"BV[0-9A-Za-z]+", value)):
+            self.video_status.setText("请输入 BV 号或纯数字 AV 号")
+            return
+        self.video_busy = True
+        self.video_query_button.setEnabled(False)
+        self.cover_save_button.setEnabled(False)
+        self.cover_data = None
+        self.cover_format = None
+        self.video_title = ""
+        self.cover_label.clear_image()
+        self.clear_video_info()
+        self.video_status.setText("正在查询视频信息")
+        self.start_thread(self.video_query_worker, value)
+
+    def video_query_worker(self, value):
+        try:
+            info = get_video_info(aid=value) if value.isascii() and value.isdigit() else get_video_info(bvid=value)
+            self.events.put(("video_info", info))
+            try:
+                self.events.put(("video_cover", fetch_cover(info.get("pic"))))
+            except (ValueError, OSError) as error:
+                self.events.put(("video_cover_error", str(error)))
+        except Exception as error:
+            self.events.put(("video_error", str(error)))
+        finally:
+            self.events.put(("video_idle", None))
+
+    def clear_video_info(self):
+        for label in self.video_fields.values():
+            label.setText("暂无")
+        self.video_description.setText("暂无")
+        while self.video_pages_layout.count():
+            item = self.video_pages_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self.video_pages_section.hide()
+        self.video_scroll.verticalScrollBar().setValue(0)
+
+    @staticmethod
+    def format_video_duration(value):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return "暂无"
+        hours, remainder = divmod(value, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+    def show_video_info(self, info):
+        self.video_title = str(info.get("title") or "封面")
+        self.clear_video_info()
+        def display(value):
+            return str(value) if value is not None and value != "" else "暂无"
+        owner = info.get("owner") if isinstance(info.get("owner"), dict) else {}
+        stat = info.get("stat") if isinstance(info.get("stat"), dict) else {}
+        pubdate = info.get("pubdate")
+        try:
+            published = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(pubdate)) if pubdate is not None else "暂无"
+        except (TypeError, ValueError, OverflowError, OSError):
+            published = "暂无"
+        self.video_fields["owner"].setText(display(owner.get("name")))
+        self.video_fields["published"].setText(published)
+        self.video_fields["duration"].setText(self.format_video_duration(info.get("duration")))
+        self.video_fields["views"].setText(display(stat.get("view")))
+        self.video_description.setText(display(info.get("desc")))
+        pages = info.get("pages")
+        pages = [p for p in pages if isinstance(p, dict) and p] if isinstance(pages, list) else []
+        if len(pages) > 1:
+            heading = QLabel("分 P")
+            heading.setStyleSheet("font-weight: 600;")
+            self.video_pages_layout.addWidget(heading)
+            for page in pages:
+                label = QLabel(f"P{display(page.get('page'))}  {display(page.get('part'))}  ·  {self.format_video_duration(page.get('duration'))}")
+                label.setTextFormat(Qt.TextFormat.PlainText)
+                label.setWordWrap(True)
+                label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                self.video_pages_layout.addWidget(label)
+            self.video_pages_section.show()
+        self.video_status.setText("视频信息已加载，正在读取封面")
+
+    def show_video_cover(self, data):
+        buffer = QBuffer()
+        buffer.setData(QByteArray(data))
+        buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+        reader = QImageReader(buffer)
+        reader.canRead()
+        image_format = bytes(reader.format()).decode("ascii", errors="ignore").lower()
+        image = reader.read()
+        if image.isNull() or not image_format:
+            self.video_status.setText("封面加载失败：返回内容不是可识别的图片")
+            return
+        self.cover_data = data
+        self.cover_format = "jpg" if image_format == "jpeg" else image_format
+        self.cover_label.set_image(image)
+        self.cover_save_button.setEnabled(True)
+        self.video_status.setText("视频信息和封面已加载")
+
+    def save_video_cover(self):
+        if self.cover_data is None:
+            return
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", self.video_title).strip(" .")[:100] or "封面"
+        path, _ = QFileDialog.getSaveFileName(self, "保存封面", f"{name}.{self.cover_format}",
+                                               f"图片 (*.{self.cover_format});;所有文件 (*)")
+        if not path:
+            return
+        try:
+            Path(path).write_bytes(self.cover_data)
+        except OSError as error:
+            self.video_status.setText(f"保存封面失败：{error}")
+        else:
+            self.video_status.setText(f"封面已保存：{path}")
+
     def switch_page(self, index):
         self.pages.setCurrentIndex(index)
+        if index == 1:
+            self.refresh_sound_status()
         for position, button in enumerate(self.nav_buttons):
             button.setChecked(position == index)
 
@@ -521,6 +788,7 @@ class BilibiliMonitorApp(QMainWindow):
 
     def _selection_changed(self, _item):
         self.config["followed_mids"] = self.selected_mids()
+        self.update_settings_feedback()
 
     def update_sound_controls(self):
         custom = self.sound_mode_combo.currentIndex() == 1
@@ -538,20 +806,32 @@ class BilibiliMonitorApp(QMainWindow):
         return [self.sound_file_list.item(index).data(Qt.ItemDataRole.UserRole)
                 for index in range(self.sound_file_list.count())]
 
-    def add_sound_files(self, paths):
+    def add_sound_files(self, paths, allow_duplicates=False):
         current = self.sound_files_from_ui()
+        names = {ntpath.basename(path).lower() for path in current}
+        rejected = []
         for path in normalise_sound_files(current + paths)[len(current):]:
+            filename = ntpath.basename(path)
+            if not allow_duplicates and filename.lower() in names:
+                rejected.append(filename)
+                continue
+            names.add(filename.lower())
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, path)
             item.setToolTip(path)
             row = QWidget()
             row_layout = QHBoxLayout(row)
             row_layout.setContentsMargins(4, 2, 4, 2)
-            name = QLabel(Path(path).name)
+            name = QLabel(filename)
+            name.setTextFormat(Qt.TextFormat.PlainText)
             name.setToolTip(path)
             name.setMinimumWidth(0)
             name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             row_layout.addWidget(name, 1)
+            status = QLabel()
+            status.setObjectName("soundFileStatus")
+            status.setStyleSheet("color: #dc2626;")
+            row_layout.addWidget(status)
             play_button = QPushButton("播放")
             play_button.clicked.connect(lambda _checked=False, file=path: self.test_sound_file(file))
             row_layout.addWidget(play_button)
@@ -563,10 +843,111 @@ class BilibiliMonitorApp(QMainWindow):
             row.ensurePolished()
             item.setSizeHint(row.sizeHint())
         self.update_sound_controls()
+        self.refresh_sound_status()
+        self.update_settings_feedback()
+        if rejected:
+            QMessageBox.warning(self, "提示音文件重名", "已跳过以下重名文件，请先重命名或移除列表中的同名项：\n" + "\n".join(dict.fromkeys(rejected)))
 
     def remove_sound_file(self, item):
         self.sound_file_list.takeItem(self.sound_file_list.row(item))
         self.update_sound_controls()
+        self.refresh_sound_status()
+        self.update_settings_feedback()
+
+    def refresh_visible_sound_status(self):
+        if not self.closed and self.pages.widget(1).isVisible():
+            self.refresh_sound_status()
+
+    def refresh_sound_status(self):
+        paths = self.sound_files_from_ui()
+        names = Counter(ntpath.basename(path).lower() for path in paths)
+        available = 0
+        for index, path in enumerate(paths):
+            exists = Path(path).is_file()
+            wav = Path(path).suffix.lower() == ".wav"
+            available += int(exists and wav)
+            errors = []
+            if not exists:
+                errors.append("文件不存在")
+            elif not wav:
+                errors.append("非 WAV 文件")
+            if names[ntpath.basename(path).lower()] > 1:
+                errors.append("文件名重复")
+            item = self.sound_file_list.item(index)
+            status = self.sound_file_list.itemWidget(item).findChild(QLabel, "soundFileStatus")
+            status.setText("；".join(errors))
+            status.setVisible(bool(errors))
+        self.sound_count_label.setText(f"已添加 {len(paths)} 个，可用 {available} 个")
+
+    def settings_snapshot(self, config):
+        return {
+            key: list(value) if isinstance(value, list) else value
+            for key, value in config.items()
+            if key in {"check_interval_minutes", "followed_dynamic_types", "followed_mids", "video_duration_filter",
+                       "close_behavior", "sound_enabled", "sound_mode", "system_sound", "sound_files"}
+        } | {"startup_enabled": self.saved_startup_enabled}
+
+    def settings_from_ui(self):
+        return {
+            "check_interval_minutes": self.interval_spin.value(),
+            "followed_dynamic_types": [key for key, check in self.type_checks.items() if check.isChecked()],
+            "video_duration_filter": self.duration_combo.currentData(),
+            "followed_mids": self.selected_mids() if self.followings else list(self.config["followed_mids"]),
+            "close_behavior": "tray" if self.close_combo.currentIndex() == 0 else "exit",
+            **self._sound_config_from_ui(),
+        }
+
+    def has_unsaved_settings(self):
+        current = self.settings_from_ui()
+        current["startup_enabled"] = self.startup_check.isChecked()
+        # Selection order does not change which accounts are monitored.
+        current["followed_mids"] = sorted(current["followed_mids"])
+        saved = dict(self.saved_settings)
+        saved["followed_mids"] = sorted(saved["followed_mids"])
+        current["followed_dynamic_types"] = sorted(current["followed_dynamic_types"])
+        saved["followed_dynamic_types"] = sorted(saved["followed_dynamic_types"])
+        return current != saved
+
+    def update_settings_feedback(self, *_args):
+        if not hasattr(self, "saved_settings"):
+            return
+        self.saved_feedback_timer.stop()
+        self.save_feedback_label.setStyleSheet("color: #b45309;")
+        self.save_feedback_label.setText("有未保存的更改" if self.has_unsaved_settings() else "")
+
+    def show_settings_error(self, message):
+        self.saved_feedback_timer.stop()
+        self.save_feedback_label.setStyleSheet("color: #dc2626;")
+        suffix = "；有未保存的更改" if self.has_unsaved_settings() else ""
+        self.save_feedback_label.setText(message + suffix)
+        self.post_status(message)
+
+    def record_saved_settings(self, show_feedback=True):
+        self.saved_settings = self.settings_snapshot(self.config)
+        self.update_settings_feedback()
+        if show_feedback and not self.has_unsaved_settings():
+            self.save_feedback_label.setStyleSheet("color: #15803d;")
+            self.save_feedback_label.setText("已保存")
+            self.saved_feedback_timer.start()
+
+    def validate_sound_names(self, paths):
+        names = [ntpath.basename(path).lower() for path in paths]
+        if len(names) != len(set(names)):
+            self.show_settings_error("提示音文件名重复，请移除冲突项后保存")
+            return False
+        return True
+
+    def persist_settings(self, candidate, show_feedback=True):
+        if not self.validate_sound_names(candidate["sound_files"]):
+            return False
+        try:
+            save_config(candidate)
+        except OSError as error:
+            self.show_settings_error(f"配置保存失败：{error}")
+            return False
+        self.config = candidate
+        self.record_saved_settings(show_feedback=show_feedback)
+        return True
 
     def _sound_config_from_ui(self):
         return {
@@ -577,17 +958,20 @@ class BilibiliMonitorApp(QMainWindow):
         }
 
     def test_sound(self):
+        self.refresh_sound_status()
         sound_config = self._sound_config_from_ui()
         sound_config["sound_enabled"] = True
         sound_config["sound_mode"] = "system"
         self.play_notification_sound(sound_config)
 
     def test_random_sound(self):
+        self.refresh_sound_status()
         sound_config = self._sound_config_from_ui()
         sound_config.update(sound_enabled=True, sound_mode="wav")
         self.play_notification_sound(sound_config)
 
     def test_sound_file(self, path):
+        self.refresh_sound_status()
         sound_config = self._sound_config_from_ui()
         sound_config.update(sound_enabled=True, sound_mode="wav")
         self.play_notification_sound(sound_config, sound_file=path)
@@ -633,33 +1017,31 @@ class BilibiliMonitorApp(QMainWindow):
     def save_settings(self, show_message=True):
         types = [key for key, check in self.type_checks.items() if check.isChecked()]
         if not types:
+            self.show_settings_error("至少选择一种动态类型")
             QMessageBox.warning(self, "设置错误", "至少选择一种动态类型")
             return False
+        self.refresh_sound_status()
+        if not self.validate_sound_names(self.sound_files_from_ui()):
+            return False
+        startup_error = None
         if show_message:
             try:
                 if self.startup_check.isChecked() or self.saved_startup_enabled:
                     set_startup_enabled(self.startup_check.isChecked())
                 self.saved_startup_enabled = self.startup_check.isChecked()
+                self.saved_settings["startup_enabled"] = self.saved_startup_enabled
             except (OSError, RuntimeError) as error:
-                self.startup_check.setChecked(self.saved_startup_enabled)
-                self.post_status(f"开机自启设置失败：{error}，其他设置仍会保存")
-        self.config.update({
-            "check_interval_minutes": self.interval_spin.value(),
-            "followed_dynamic_types": types,
-            "followed_mids": self.selected_mids() if self.followings else self.config["followed_mids"],
-            "close_behavior": "tray" if self.close_combo.currentIndex() == 0 else "exit",
-            **self._sound_config_from_ui(),
-        })
-        try:
-            save_config(self.config)
-        except OSError as error:
-            self.post_status(f"配置保存失败：{error}")
+                startup_error = f"开机自启设置失败：{error}，其他设置已保存"
+        candidate = {**self.config, **self.settings_from_ui()}
+        if not self.persist_settings(candidate, show_feedback=not startup_error):
             return False
+        if startup_error:
+            self.show_settings_error(startup_error)
         if show_message and self.monitoring and not self.busy:
             self.schedule_next_check()
-        if show_message:
+        if show_message and not startup_error:
             self.post_status(f"设置已保存：{len(self.config['followed_mids'])} 个 UP 主，间隔 {self.interval_spin.value()} 分钟")
-        return True
+        return startup_error is None
 
     def set_all_selection(self, selected):
         self.follow_list.blockSignals(True)
@@ -667,6 +1049,7 @@ class BilibiliMonitorApp(QMainWindow):
             self.follow_list.item(index).setCheckState(Qt.CheckState.Checked if selected else Qt.CheckState.Unchecked)
         self.follow_list.blockSignals(False)
         self.config["followed_mids"] = self.selected_mids()
+        self.update_settings_feedback()
 
     def update_followings(self, followings):
         prior = self.refresh_selection_snapshot if self.refresh_selection_snapshot is not None else set(self.config.get("followed_mids", []))
@@ -687,6 +1070,7 @@ class BilibiliMonitorApp(QMainWindow):
         if removed:
             self.post_status(f"以下已选 MID 已不在关注列表中，已取消监控：{', '.join(sorted(removed))}")
         self.config["followed_mids"] = sorted(prior & available)
+        self.update_settings_feedback()
         self.filter_followings(self.search_edit.text())
 
     def toggle_monitoring(self):
@@ -751,14 +1135,15 @@ class BilibiliMonitorApp(QMainWindow):
         self.cancel_event.clear()
         self.check_button.setEnabled(False)
         self.post_status("正在检查动态")
-        self.start_thread(self.check_worker, list(self.config["followed_mids"]), list(self.config["followed_dynamic_types"]))
+        self.start_thread(self.check_worker, list(self.config["followed_mids"]),
+                          list(self.config["followed_dynamic_types"]), self.config.get("video_duration_filter", "all"))
 
-    def check_worker(self, mids, types):
+    def check_worker(self, mids, types, duration_filter):
         try:
             def check_status(message):
                 if message not in ("本次无新增动态",) and not message.startswith("发现 "):
                     self.post_status(message)
-            dynamics = self.client.get_followed_dynamics(mids, types, check_status)
+            dynamics = self.client.get_followed_dynamics(mids, types, check_status, video_duration_filter=duration_filter)
             self.events.put(("result", dynamics))
             self.events.put(("checked", time.time()))
         except TaskCancelledError:
@@ -825,6 +1210,17 @@ class BilibiliMonitorApp(QMainWindow):
                             self.toggle_monitoring()
                 elif event == "schedule":
                     self.schedule_next_check()
+                elif event == "video_info":
+                    self.show_video_info(payload)
+                elif event == "video_cover":
+                    self.show_video_cover(payload)
+                elif event == "video_cover_error":
+                    self.video_status.setText(f"封面加载失败：{payload}")
+                elif event == "video_error":
+                    self.video_status.setText(f"视频查询失败：{payload}")
+                elif event == "video_idle":
+                    self.video_busy = False
+                    self.video_query_button.setEnabled(True)
         except queue.Empty:
             pass
 
@@ -925,8 +1321,7 @@ class BilibiliMonitorApp(QMainWindow):
 
     def handle_window_close(self):
         if self.close_combo.currentIndex() == 0:
-            self.config["close_behavior"] = "tray"
-            save_config(self.config)
+            self.persist_settings({**self.config, "close_behavior": "tray"}, show_feedback=False)
             return self.hide_to_tray()
         else:
             self.exit_app()
@@ -950,6 +1345,8 @@ class BilibiliMonitorApp(QMainWindow):
         self.cancel_event.set()
         self.check_timer.stop()
         self.event_timer.stop()
+        self.sound_status_timer.stop()
+        self.saved_feedback_timer.stop()
         self.stop_tray_alert()
         if self.tray_icon:
             self.tray_icon.hide()

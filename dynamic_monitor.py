@@ -9,6 +9,37 @@ TYPE_NAMES = {
     "forward_video": "转发视频",
     "forward_text": "转发动态",
 }
+VIDEO_DURATION_THRESHOLD_SECONDS = 210
+
+
+def parse_video_duration(value) -> Optional[int]:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value if value >= 0 else None
+    if not isinstance(value, str):
+        return None
+    parts = value.strip().split(":")
+    if len(parts) not in (1, 2, 3) or not all(
+        part.isascii() and part.isdecimal() for part in parts
+    ):
+        return None
+    numbers = [int(part) for part in parts]
+    if any(number >= 60 for number in numbers[1:]):
+        return None
+    seconds = 0
+    for number in numbers:
+        seconds = seconds * 60 + number
+    return seconds
+
+
+def matches_video_duration(dynamic: dict, duration_filter: str) -> bool:
+    if dynamic["type"] != "video" or duration_filter not in ("long", "short"):
+        return True
+    duration = dynamic.get("duration_seconds")
+    if duration is None:
+        return True
+    if duration_filter == "long":
+        return duration > VIDEO_DURATION_THRESHOLD_SECONDS
+    return duration <= VIDEO_DURATION_THRESHOLD_SECONDS
 
 
 def format_publish_time(value) -> str:

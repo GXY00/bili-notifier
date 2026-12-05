@@ -4,6 +4,7 @@
     "DYNAMIC_TYPE_DRAW"
   ],
   "check_interval_minutes": 1,
+  "video_duration_filter": "all",
   "followed_mids": [],
   "close_behavior": "tray",
   "sound_enabled": true,
