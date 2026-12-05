@@ -126,15 +126,41 @@ class UploadGitHubTests(unittest.TestCase):
 
     def test_missing_identity_stops_before_staging(self):
         self.git("config", "--unset", "user.email")
+        (self.repo / "new.txt").write_text("new", encoding="utf-8")
         result = self.upload()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("缺少提交邮箱", result.stdout)
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "")
+
+    def test_missing_name_stops_before_staging(self):
+        self.git("config", "--unset", "user.name")
+        (self.repo / "new.txt").write_text("new", encoding="utf-8")
+        result = self.upload()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("缺少提交姓名", result.stdout)
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "")
+
+    def test_non_repository_stops_with_clear_error(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        for filename in ("upload_github.ps1", "upload_github.bat"):
+            shutil.copyfile(PROJECT_ROOT / filename, outside / filename)
+        result = subprocess.run(
+            [POWERSHELL, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-File", str(outside / "upload_github.ps1")],
+            cwd=self.root, env=self.env, capture_output=True,
+            encoding="utf-8", errors="replace", timeout=45,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("不是有效的 Git 仓库", result.stdout)
 
     def test_detached_head_stops_before_staging(self):
         self.git("checkout", "--detach")
+        (self.repo / "new.txt").write_text("new", encoding="utf-8")
         result = self.upload()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("分离 HEAD", result.stdout)
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "")
 
     def test_batch_launcher_propagates_success_and_failure(self):
         self.assert_uploaded(self.upload(launcher=True))

@@ -5,8 +5,15 @@ cd /d "%~dp0"
 set "PYTHON=%~dp0.venv\Scripts\python.exe"
 rem Keep the release output separate from an existing runtime folder. The
 rem application may create a protected cookie file inside dist\BilibiliNotifier.
-set "DIST_ROOT=%~dp0dist_release"
+rem Each build gets a separate output folder, so existing runtime data is kept.
+set "DIST_ROOT=%~dp0dist_release\build-%RANDOM%-%RANDOM%"
 set "OUTPUT_DIR=%DIST_ROOT%\BilibiliNotifier"
+
+if exist "%DIST_ROOT%" (
+    echo [ERROR] Build output already exists: "%DIST_ROOT%"
+    pause
+    exit /b 1
+)
 
 if not exist "%PYTHON%" (
     echo [ERROR] Project virtual environment was not found:
@@ -49,10 +56,11 @@ echo Building BilibiliNotifier...
     --windowed ^
     --onedir ^
     --distpath "%DIST_ROOT%" ^
+    --workpath "%~dp0build\BilibiliNotifier-work" ^
+    --specpath "%~dp0build" ^
     --icon "%~dp0app.ico" ^
     --add-data "%~dp0app.ico;." ^
     --name BilibiliNotifier ^
-    --collect-all PySide6 ^
     "%~dp0bilibili_followed_dynamics.py"
 
 if errorlevel 1 (

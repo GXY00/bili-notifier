@@ -20,7 +20,10 @@ import qrcode
 import requests
 import requests.utils as request_utils
 from config_store import DEFAULT_CONFIG, load_config as _load_config, save_config as _save_config
-from dynamic_monitor import dynamic_identity, format_dynamic, format_publish_time, legacy_dynamic_identity
+from dynamic_monitor import (
+    dynamic_identity, format_dynamic, format_publish_time, legacy_dynamic_identity,
+    matches_video_duration, parse_video_duration,
+)
 
 
 ROOT_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
@@ -308,6 +311,8 @@ class BilibiliClient:
         selected_mids: list[str],
         dynamic_types: list[str],
         on_status: Optional[Callable[[str], None]] = None,
+        *,
+        video_duration_filter: str = "all",
     ) -> list[dict]:
         self._check_cancelled()
         if not selected_mids:
@@ -339,10 +344,14 @@ class BilibiliClient:
             if dynamic_type == "DYNAMIC_TYPE_AV":
                 archive = ((module_dynamic.get("major") or {}).get("archive") or {})
                 if archive.get("bvid"):
+                    duration = parse_video_duration(archive.get("duration"))
+                    if duration is None:
+                        duration = parse_video_duration(archive.get("duration_text"))
                     dynamics.append({
                         "type": "video", "name": author_name, "mid": author_mid,
                         "pub_ts": pub_ts, "title": archive.get("title", ""),
                         "bvid": archive["bvid"], "dynamic_id": item_id,
+                        "duration_seconds": duration,
                     })
             elif dynamic_type == "DYNAMIC_TYPE_DRAW":
                 opus = ((module_dynamic.get("major") or {}).get("opus") or {})
@@ -409,6 +418,12 @@ class BilibiliClient:
         temp_file = OLD_BVID_FILE.with_suffix(".json.tmp")
         temp_file.write_text(json.dumps(merged_ids, ensure_ascii=False), encoding="utf-8")
         temp_file.replace(OLD_BVID_FILE)
+        # Filter after recording every checked dynamic so changing the setting
+        # does not replay videos excluded by an earlier check.
+        new_dynamics = [
+            dynamic for dynamic in new_dynamics
+            if matches_video_duration(dynamic, video_duration_filter)
+        ]
         if new_dynamics:
             status(f"发现 {len(new_dynamics)} 个新动态")
         else:
@@ -438,6 +453,7 @@ def run_console() -> None:
                 selected_mids,
                 config.get("followed_dynamic_types", DEFAULT_CONFIG["followed_dynamic_types"]),
                 print,
+                video_duration_filter=config.get("video_duration_filter", "all"),
             )
             if dynamics:
                 print_dynamics(dynamics)
