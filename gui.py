@@ -16,7 +16,7 @@ except ImportError:
     winsound = None
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QTimer, Qt, QUrl
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QMetaObject, QThread, QTimer, Qt, QUrl
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QImageReader, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
@@ -35,6 +35,10 @@ from config_store import normalise_sound_files
 from startup_manager import is_startup_enabled, set_startup_enabled
 from uapi_bilibili_videoinfo import get_video_info
 from video_cover import fetch_cover
+from qq_bot import (
+    AccessTokenCache, QQBotClient, QQGatewayWorker, can_reply,
+    format_dynamics_message,
+)
 
 
 APP_VERSION = "1.3"
@@ -180,6 +184,10 @@ class BilibiliMonitorApp(QMainWindow):
         self.cover_data = None
         self.cover_format = None
         self.video_title = ""
+        self.qq_gateway_thread = None
+        self.qq_gateway_worker = None
+        self.qq_token_cache = None
+        self.qq_reply_context = None
 
         self.saved_startup_enabled = is_startup_enabled()
         self.close_behavior_value = self.config.get("close_behavior") == "tray"
@@ -201,6 +209,7 @@ class BilibiliMonitorApp(QMainWindow):
         self.sound_status_timer.timeout.connect(self.refresh_visible_sound_status)
 
         self.build_ui()
+        self.start_qq_gateway()
         self.saved_settings = self.settings_snapshot(self.config)
         self.update_settings_feedback()
         self.sound_status_timer.start()
@@ -481,6 +490,36 @@ class BilibiliMonitorApp(QMainWindow):
         sound_note.setObjectName("muted")
         sound_layout.addWidget(sound_note, 6, 0, 1, 3)
         settings_layout.addWidget(sound_group)
+
+        qq_group = QGroupBox("QQ Bot 通知")
+        qq_group.setObjectName("settingsGroup")
+        qq_layout = QGridLayout(qq_group)
+        self.qq_enabled_check = QCheckBox("启用官方 QQ Bot 被动回复提醒")
+        self.qq_enabled_check.setChecked(self.config.get("qq_bot_enabled", False))
+        qq_layout.addWidget(self.qq_enabled_check, 0, 0, 1, 2)
+        qq_layout.addWidget(QLabel("AppID"), 1, 0)
+        self.qq_app_id_edit = QLineEdit(self.config.get("qq_app_id", ""))
+        qq_layout.addWidget(self.qq_app_id_edit, 1, 1)
+        qq_layout.addWidget(QLabel("AppSecret"), 2, 0)
+        self.qq_app_secret_edit = QLineEdit(self.config.get("qq_app_secret", ""))
+        self.qq_app_secret_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        qq_layout.addWidget(self.qq_app_secret_edit, 2, 1)
+        qq_layout.addWidget(QLabel("目标 OpenID"), 3, 0)
+        self.qq_target_label = QLabel(self.config.get("qq_target_openid") or "首次私聊机器人后自动绑定")
+        self.qq_target_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        qq_layout.addWidget(self.qq_target_label, 3, 1)
+        self.qq_status_label = QLabel("未连接")
+        self.qq_status_label.setObjectName("muted")
+        self.qq_status_label.setWordWrap(True)
+        qq_layout.addWidget(self.qq_status_label, 4, 0, 1, 2)
+        qq_note = QLabel("主动推送不可用。先私聊机器人发送一条消息；之后仅在该消息 60 分钟内最多回复 5 次。需在 QQ 开放平台配置消息 URL（bilibili.com、t.bilibili.com）。AppSecret 保存在本机 config.json。")
+        qq_note.setObjectName("muted")
+        qq_note.setWordWrap(True)
+        qq_layout.addWidget(qq_note, 5, 0, 1, 2)
+        self.qq_reconnect_button = QPushButton("保存后连接")
+        self.qq_reconnect_button.clicked.connect(self.save_settings)
+        qq_layout.addWidget(self.qq_reconnect_button, 6, 1)
+        settings_layout.addWidget(qq_group)
         settings_layout.addStretch()
         save_button = QPushButton("保存设置")
         save_button.setObjectName("primaryButton")
@@ -493,11 +532,13 @@ class BilibiliMonitorApp(QMainWindow):
         save_row.addWidget(self.save_feedback_label, 1)
         layout.addLayout(save_row)
         self.interval_spin.valueChanged.connect(self.update_settings_feedback)
-        for check in (*self.type_checks.values(), self.startup_check, self.sound_enabled_check):
+        for check in (*self.type_checks.values(), self.startup_check, self.sound_enabled_check, self.qq_enabled_check):
             check.toggled.connect(self.update_settings_feedback)
         for combo in (self.duration_combo, self.close_combo, self.sound_mode_combo, self.system_sound_combo):
             combo.currentIndexChanged.connect(self.update_settings_feedback)
         self.update_sound_controls()
+        self.qq_app_id_edit.textChanged.connect(self.update_settings_feedback)
+        self.qq_app_secret_edit.textChanged.connect(self.update_settings_feedback)
         return page
 
     def build_log_page(self):
@@ -720,6 +761,63 @@ class BilibiliMonitorApp(QMainWindow):
     def start_thread(self, target, *args):
         threading.Thread(target=target, args=args, daemon=True).start()
 
+    def stop_qq_gateway(self):
+        if not self.qq_gateway_thread:
+            return
+        if self.qq_gateway_thread.isRunning():
+            QMetaObject.invokeMethod(self.qq_gateway_worker, "stop", Qt.ConnectionType.QueuedConnection)
+            if not self.qq_gateway_thread.wait(2000):
+                self.qq_gateway_thread.quit()
+                self.qq_gateway_thread.wait(1000)
+        self.qq_gateway_worker = None
+        self.qq_gateway_thread = None
+
+    def start_qq_gateway(self):
+        self.stop_qq_gateway()
+        self.qq_reply_context = None
+        self.qq_token_cache = None
+        if not self.config.get("qq_bot_enabled"):
+            if hasattr(self, "qq_status_label"):
+                self.qq_status_label.setText("未启用")
+            return
+        app_id = self.config.get("qq_app_id", "")
+        app_secret = self.config.get("qq_app_secret", "")
+        if not app_id or not app_secret:
+            self.events.put(("qq_status", "请填写 QQ Bot AppID 和 AppSecret 并保存"))
+            return
+        self.qq_token_cache = AccessTokenCache(app_id, app_secret)
+        self.qq_gateway_thread = QThread(self)
+        self.qq_gateway_worker = QQGatewayWorker(
+            self.qq_token_cache, self.config.get("qq_target_openid", ""))
+        self.qq_gateway_worker.moveToThread(self.qq_gateway_thread)
+        self.qq_gateway_thread.started.connect(self.qq_gateway_worker.start)
+        self.qq_gateway_worker.status.connect(lambda message: self.events.put(("qq_status", message)))
+        self.qq_gateway_worker.message_context.connect(lambda context: self.events.put(("qq_context", context)))
+        self.qq_gateway_worker.stopped.connect(self.qq_gateway_thread.quit)
+        self.qq_gateway_thread.start()
+
+    def notify_qq(self, dynamics):
+        if not self.config.get("qq_bot_enabled"):
+            return
+        if not self.qq_token_cache:
+            return
+        context = self.qq_reply_context
+        if not can_reply(context):
+            self.write_log("QQ 未发送：请先在 QQ 中私聊机器人；回复窗口过期或次数用完后需重新发消息")
+            return
+        context["sent_count"] += 1
+        content = format_dynamics_message(dynamics)
+        client = QQBotClient(self.qq_token_cache)
+        self.start_thread(self._qq_send_worker, client, context["openid"], context["message_id"],
+                          context["sent_count"], content)
+
+    def _qq_send_worker(self, client, openid, message_id, message_sequence, content):
+        try:
+            client.send_passive_reply(openid, message_id, content, message_sequence)
+            self.events.put(("qq_send_result", "QQ 被动回复已发送"))
+        except Exception as error:
+            self.events.put(("qq_send_result", f"QQ 通知发送失败：{error}"))
+
     def start_login(self, force=False):
         if self.busy or self.closed:
             return
@@ -884,7 +982,8 @@ class BilibiliMonitorApp(QMainWindow):
             key: list(value) if isinstance(value, list) else value
             for key, value in config.items()
             if key in {"check_interval_minutes", "followed_dynamic_types", "followed_mids", "video_duration_filter",
-                       "close_behavior", "sound_enabled", "sound_mode", "system_sound", "sound_files"}
+                       "close_behavior", "sound_enabled", "sound_mode", "system_sound", "sound_files",
+                       "qq_bot_enabled", "qq_app_id", "qq_app_secret", "qq_target_openid"}
         } | {"startup_enabled": self.saved_startup_enabled}
 
     def settings_from_ui(self):
@@ -894,6 +993,10 @@ class BilibiliMonitorApp(QMainWindow):
             "video_duration_filter": self.duration_combo.currentData(),
             "followed_mids": self.selected_mids() if self.followings else list(self.config["followed_mids"]),
             "close_behavior": "tray" if self.close_combo.currentIndex() == 0 else "exit",
+            "qq_bot_enabled": self.qq_enabled_check.isChecked(),
+            "qq_app_id": self.qq_app_id_edit.text().strip(),
+            "qq_app_secret": self.qq_app_secret_edit.text().strip(),
+            "qq_target_openid": self.config.get("qq_target_openid", ""),
             **self._sound_config_from_ui(),
         }
 
@@ -940,6 +1043,14 @@ class BilibiliMonitorApp(QMainWindow):
     def persist_settings(self, candidate, show_feedback=True):
         if not self.validate_sound_names(candidate["sound_files"]):
             return False
+        previous_qq_settings = tuple(
+            self.config.get(key) for key in
+            ("qq_bot_enabled", "qq_app_id", "qq_app_secret", "qq_target_openid")
+        )
+        next_qq_settings = tuple(
+            candidate.get(key) for key in
+            ("qq_bot_enabled", "qq_app_id", "qq_app_secret", "qq_target_openid")
+        )
         try:
             save_config(candidate)
         except OSError as error:
@@ -947,6 +1058,8 @@ class BilibiliMonitorApp(QMainWindow):
             return False
         self.config = candidate
         self.record_saved_settings(show_feedback=show_feedback)
+        if previous_qq_settings != next_qq_settings:
+            self.start_qq_gateway()
         return True
 
     def _sound_config_from_ui(self):
@@ -1183,6 +1296,27 @@ class BilibiliMonitorApp(QMainWindow):
                         self.play_notification_sound()
                         if self.hidden:
                             self.notify_tray()
+                        self.notify_qq(payload)
+                elif event == "qq_status":
+                    self.qq_status_label.setText(payload)
+                    self.write_log(payload)
+                elif event == "qq_context":
+                    target = self.config.get("qq_target_openid", "")
+                    if target and target != payload["openid"]:
+                        continue
+                    if not target:
+                        self.config["qq_target_openid"] = payload["openid"]
+                        try:
+                            save_config(self.config)
+                        except OSError as error:
+                            self.write_log(f"保存 QQ 目标 OpenID 失败：{error}")
+                        else:
+                            self.qq_target_label.setText(payload["openid"])
+                            self.saved_settings = self.settings_snapshot(self.config)
+                    self.qq_reply_context = {**payload, "sent_count": 0}
+                    self.write_log("已绑定 QQ 通知对象；该条私聊消息可用于 60 分钟内最多 5 次回复")
+                elif event == "qq_send_result":
+                    self.write_log(payload)
                 elif event == "checked":
                     self.last_check_at = payload
                     self.check_time_label.setText(self._check_time_text())
@@ -1348,6 +1482,7 @@ class BilibiliMonitorApp(QMainWindow):
         self.sound_status_timer.stop()
         self.saved_feedback_timer.stop()
         self.stop_tray_alert()
+        self.stop_qq_gateway()
         if self.tray_icon:
             self.tray_icon.hide()
         QApplication.quit()

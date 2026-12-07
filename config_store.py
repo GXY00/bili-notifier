@@ -15,6 +15,10 @@ DEFAULT_CONFIG = {
     "sound_mode": "system",
     "system_sound": "asterisk",
     "sound_files": [],
+    "qq_bot_enabled": False,
+    "qq_app_id": "",
+    "qq_app_secret": "",
+    "qq_target_openid": "",
 }
 VALID_DYNAMIC_TYPES = frozenset({"DYNAMIC_TYPE_AV", "DYNAMIC_TYPE_DRAW", "DYNAMIC_TYPE_FORWARD"})
 VALID_VIDEO_DURATION_FILTERS = frozenset({"all", "long", "short"})
@@ -80,6 +84,10 @@ def normalise_config(config) -> dict:
     raw_files = config.get("sound_files") if "sound_files" in config else [config.get("sound_file")]
     merged["sound_files"] = normalise_sound_files(raw_files)
     merged.pop("sound_file", None)
+    merged["qq_bot_enabled"] = merged.get("qq_bot_enabled") if isinstance(merged.get("qq_bot_enabled"), bool) else False
+    for key in ("qq_app_id", "qq_app_secret", "qq_target_openid"):
+        value = merged.get(key)
+        merged[key] = value.strip() if isinstance(value, str) else ""
     return merged
 
 

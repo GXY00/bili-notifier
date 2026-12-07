@@ -10,5 +10,9 @@
   "sound_enabled": true,
   "sound_mode": "system",
   "system_sound": "asterisk",
-  "sound_files": []
+  "sound_files": [],
+  "qq_bot_enabled": false,
+  "qq_app_id": "",
+  "qq_app_secret": "",
+  "qq_target_openid": ""
 }
