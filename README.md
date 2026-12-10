@@ -87,6 +87,7 @@ git config user.email "你的邮箱"
 - **关闭窗口**：选择“隐藏到系统托盘”后点窗口关闭按钮，程序会继续监控并驻留在 Windows 系统托盘；选择“直接退出”则关闭程序。托盘菜单可恢复窗口或退出程序。底部“退出”按钮始终直接退出。
 - **托盘通知**：发现新动态时按声音设置播放一次提示音；窗口隐藏时同时使托盘图标持续闪烁，恢复窗口后停止闪烁。声音提示与窗口是否隐藏无关。
 - **QQ Bot 通知**：可在设置页填写 QQ 开放平台机器人 AppID、AppSecret 并启用。官方主动推送已停止提供，因此本程序只使用单聊被动回复：先私聊机器人发送消息，程序会自动绑定首个发来消息的 OpenID，并在该条消息后的 60 分钟内最多回复 5 次。每轮新动态合并为一条 QQ 消息；回复窗口过期或次数用尽时不会排队补发，需要再次私聊机器人。QQ 开放平台的消息 URL 配置中需允许 `bilibili.com` 和 `t.bilibili.com`，否则提醒正文中的链接可能导致发送失败。Gateway 连接期间程序需保持运行和联网。AppSecret 保存在本机 `config.json`，分发 EXE 时凭据可能被提取。
+- **邮件提醒**：可在设置页配置通用 SMTP 邮件提醒。每轮发现的新动态合并为一封邮件，包含 UP 主、标题和动态链接；测试按钮发送不含真实动态的测试邮件。支持 SSL/TLS 和 STARTTLS。发送失败会等待 3 秒后重试一次，仍失败时记录到运行日志，不会稍后补发。SMTP 授权码保存在本机 `config.json`，请勿提交或公开该文件。
 - **开机自启**：设置页勾选后写入当前 Windows 用户的启动项，登录 Windows 后程序自动启动并隐藏到托盘。首次没有有效 Cookie 时会显示窗口用于扫码。
 
 原始动态响应仍保存到 `bili/jsonAll.json`，已处理动态 ID 保存到 `bili/old_bvid.json`。
@@ -117,6 +118,8 @@ git config user.email "你的邮箱"
 自定义提示音路径保存在 `sound_files` 列表中，使用时将 `sound_mode` 设为 `"wav"`。旧配置中的单个 `sound_file` 会自动转换为列表，保存设置后使用新字段；清空列表后不会恢复旧文件。
 
 QQ Bot 设置保存在 `qq_bot_enabled`、`qq_app_id`、`qq_app_secret` 和 `qq_target_openid` 字段中。首次收到 QQ 私聊事件时自动绑定目标 OpenID。不要将含有 AppSecret 的 `config.json` 提交到 GitHub；EXE 使用方可从本地配置中读取该凭据。
+
+邮件设置保存在 `email_enabled`、`smtp_host`、`smtp_port`、`smtp_security`、`smtp_username`、`smtp_app_password` 和 `email_recipient` 字段中。发件邮箱同时用作 SMTP 登录账号。请从邮箱服务商获取 SMTP 地址、端口和授权码；`smtp_security` 使用 `ssl` 或 `starttls`。SMTP 授权码以明文保存在本机 `config.json` 中，不要提交到 GitHub 或分享该文件。
 
 ## 数据文件
 

@@ -68,7 +68,7 @@ def can_reply(context, now=None):
         return False
     now = time.monotonic() if now is None else now
     return (
-        now - context["received_at"] < REPLY_WINDOW_SECONDS
+        now < context["received_at"] + REPLY_WINDOW_SECONDS
         and context["sent_count"] < MAX_REPLIES_PER_MESSAGE
     )
 
