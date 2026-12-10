@@ -215,12 +215,12 @@ class SoundGuiTests(unittest.TestCase):
         self.assertEqual(self.window.sound_status_timer.interval(), 2000)
         self.window.sound_status_timer.setInterval(10)
         Path(self.files[0]).unlink()
-        QTest.qWait(50)
+        QTest.qWait(150)
         self.assertEqual(self.row_status(0).text(), "文件不存在")
         self.assertFalse(self.window.has_unsaved_settings())
         self.window.switch_page(0)
         with patch.object(self.window, "refresh_sound_status") as refresh:
-            QTest.qWait(50)
+            QTest.qWait(150)
             refresh.assert_not_called()
 
     def test_setting_changes_and_reverts_update_dirty_feedback(self):
@@ -280,7 +280,7 @@ class SoundGuiTests(unittest.TestCase):
             self.assertEqual(self.window.save_feedback_label.text(), "已保存")
             self.assertEqual(self.window.saved_feedback_timer.interval(), 3000)
             self.window.saved_feedback_timer.start(10)
-            QTest.qWait(50)
+            QTest.qWait(150)
             self.assertEqual(self.window.save_feedback_label.text(), "")
             self.window.save_settings(show_message=False)
             self.window.save_settings(show_message=False)

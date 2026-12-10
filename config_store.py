@@ -19,11 +19,19 @@ DEFAULT_CONFIG = {
     "qq_app_id": "",
     "qq_app_secret": "",
     "qq_target_openid": "",
+    "email_enabled": False,
+    "smtp_host": "",
+    "smtp_port": 465,
+    "smtp_security": "ssl",
+    "smtp_username": "",
+    "smtp_app_password": "",
+    "email_recipient": "",
 }
 VALID_DYNAMIC_TYPES = frozenset({"DYNAMIC_TYPE_AV", "DYNAMIC_TYPE_DRAW", "DYNAMIC_TYPE_FORWARD"})
 VALID_VIDEO_DURATION_FILTERS = frozenset({"all", "long", "short"})
 VALID_SOUND_MODES = frozenset({"system", "wav"})
 VALID_SYSTEM_SOUNDS = frozenset({"asterisk", "exclamation", "question", "hand"})
+VALID_SMTP_SECURITY = frozenset({"ssl", "starttls"})
 MIN_INTERVAL_MINUTES = 1
 MAX_INTERVAL_MINUTES = 7 * 24 * 60
 
@@ -88,6 +96,20 @@ def normalise_config(config) -> dict:
     for key in ("qq_app_id", "qq_app_secret", "qq_target_openid"):
         value = merged.get(key)
         merged[key] = value.strip() if isinstance(value, str) else ""
+    merged["email_enabled"] = merged.get("email_enabled") if isinstance(merged.get("email_enabled"), bool) else False
+    for key in ("smtp_host", "smtp_username", "smtp_app_password", "email_recipient"):
+        value = merged.get(key)
+        merged[key] = value.strip() if isinstance(value, str) else ""
+    try:
+        raw_smtp_port = merged.get("smtp_port", 465)
+        smtp_port = 465 if isinstance(raw_smtp_port, bool) else int(raw_smtp_port)
+    except (TypeError, ValueError):
+        smtp_port = 465
+    merged["smtp_port"] = min(65535, max(1, smtp_port))
+    smtp_security = merged.get("smtp_security")
+    merged["smtp_security"] = (
+        smtp_security if isinstance(smtp_security, str) and smtp_security in VALID_SMTP_SECURITY else "ssl"
+    )
     return merged
 
 

@@ -39,6 +39,7 @@ from qq_bot import (
     AccessTokenCache, QQBotClient, QQGatewayWorker, can_reply,
     format_dynamics_message,
 )
+from email_notifier import send_email, validate_email_config
 
 
 APP_VERSION = "1.3"
@@ -187,6 +188,7 @@ class BilibiliMonitorApp(QMainWindow):
         self.qq_gateway_thread = None
         self.qq_gateway_worker = None
         self.qq_token_cache = None
+        self.qq_gateway_ready = False
         self.qq_reply_context = None
 
         self.saved_startup_enabled = is_startup_enabled()
@@ -516,10 +518,54 @@ class BilibiliMonitorApp(QMainWindow):
         qq_note.setObjectName("muted")
         qq_note.setWordWrap(True)
         qq_layout.addWidget(qq_note, 5, 0, 1, 2)
+        self.qq_test_button = QPushButton("发送测试通知")
+        self.qq_test_button.clicked.connect(self.test_qq_notification)
+        qq_layout.addWidget(self.qq_test_button, 6, 0)
         self.qq_reconnect_button = QPushButton("保存后连接")
         self.qq_reconnect_button.clicked.connect(self.save_settings)
         qq_layout.addWidget(self.qq_reconnect_button, 6, 1)
         settings_layout.addWidget(qq_group)
+
+        email_group = QGroupBox("邮件提醒")
+        email_group.setObjectName("settingsGroup")
+        email_layout = QGridLayout(email_group)
+        self.email_enabled_check = QCheckBox("发现新动态时发送邮件")
+        self.email_enabled_check.setChecked(self.config.get("email_enabled", False))
+        email_layout.addWidget(self.email_enabled_check, 0, 0, 1, 2)
+        email_layout.addWidget(QLabel("SMTP 服务器"), 1, 0)
+        self.smtp_host_edit = QLineEdit(self.config.get("smtp_host", ""))
+        self.smtp_host_edit.setPlaceholderText("例如 smtp.example.com")
+        email_layout.addWidget(self.smtp_host_edit, 1, 1, 1, 2)
+        email_layout.addWidget(QLabel("端口"), 2, 0)
+        self.smtp_port_spin = QSpinBox()
+        self.smtp_port_spin.setRange(1, 65535)
+        self.smtp_port_spin.setValue(int(self.config.get("smtp_port", 465)))
+        email_layout.addWidget(self.smtp_port_spin, 2, 1)
+        email_layout.addWidget(QLabel("加密方式"), 2, 2)
+        self.smtp_security_combo = QComboBox()
+        self.smtp_security_combo.addItem("SSL/TLS", "ssl")
+        self.smtp_security_combo.addItem("STARTTLS", "starttls")
+        self.smtp_security_combo.setCurrentIndex(self.smtp_security_combo.findData(self.config.get("smtp_security", "ssl")))
+        email_layout.addWidget(self.smtp_security_combo, 2, 3)
+        email_layout.addWidget(QLabel("发件邮箱"), 3, 0)
+        self.smtp_username_edit = QLineEdit(self.config.get("smtp_username", ""))
+        self.smtp_username_edit.setPlaceholderText("同时作为 SMTP 登录账号")
+        email_layout.addWidget(self.smtp_username_edit, 3, 1, 1, 3)
+        email_layout.addWidget(QLabel("邮箱授权码"), 4, 0)
+        self.smtp_app_password_edit = QLineEdit(self.config.get("smtp_app_password", ""))
+        self.smtp_app_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        email_layout.addWidget(self.smtp_app_password_edit, 4, 1, 1, 3)
+        email_layout.addWidget(QLabel("收件邮箱"), 5, 0)
+        self.email_recipient_edit = QLineEdit(self.config.get("email_recipient", ""))
+        email_layout.addWidget(self.email_recipient_edit, 5, 1, 1, 3)
+        email_note = QLabel("请按邮箱服务商提供的 SMTP 地址、端口和授权码填写。常见端口：SSL/TLS 465、STARTTLS 587。授权码保存在本机 config.json 中。")
+        email_note.setObjectName("muted")
+        email_note.setWordWrap(True)
+        email_layout.addWidget(email_note, 6, 0, 1, 4)
+        self.email_test_button = QPushButton("发送测试邮件")
+        self.email_test_button.clicked.connect(self.test_email_notification)
+        email_layout.addWidget(self.email_test_button, 7, 0)
+        settings_layout.addWidget(email_group)
         settings_layout.addStretch()
         save_button = QPushButton("保存设置")
         save_button.setObjectName("primaryButton")
@@ -532,13 +578,19 @@ class BilibiliMonitorApp(QMainWindow):
         save_row.addWidget(self.save_feedback_label, 1)
         layout.addLayout(save_row)
         self.interval_spin.valueChanged.connect(self.update_settings_feedback)
-        for check in (*self.type_checks.values(), self.startup_check, self.sound_enabled_check, self.qq_enabled_check):
+        for check in (*self.type_checks.values(), self.startup_check, self.sound_enabled_check,
+                      self.qq_enabled_check, self.email_enabled_check):
             check.toggled.connect(self.update_settings_feedback)
         for combo in (self.duration_combo, self.close_combo, self.sound_mode_combo, self.system_sound_combo):
             combo.currentIndexChanged.connect(self.update_settings_feedback)
         self.update_sound_controls()
         self.qq_app_id_edit.textChanged.connect(self.update_settings_feedback)
         self.qq_app_secret_edit.textChanged.connect(self.update_settings_feedback)
+        for edit in (self.smtp_host_edit, self.smtp_username_edit, self.smtp_app_password_edit,
+                     self.email_recipient_edit):
+            edit.textChanged.connect(self.update_settings_feedback)
+        self.smtp_port_spin.valueChanged.connect(self.update_settings_feedback)
+        self.smtp_security_combo.currentIndexChanged.connect(self.update_settings_feedback)
         return page
 
     def build_log_page(self):
@@ -762,6 +814,7 @@ class BilibiliMonitorApp(QMainWindow):
         threading.Thread(target=target, args=args, daemon=True).start()
 
     def stop_qq_gateway(self):
+        self.qq_gateway_ready = False
         if not self.qq_gateway_thread:
             return
         if self.qq_gateway_thread.isRunning():
@@ -776,6 +829,7 @@ class BilibiliMonitorApp(QMainWindow):
         self.stop_qq_gateway()
         self.qq_reply_context = None
         self.qq_token_cache = None
+        self.qq_gateway_ready = False
         if not self.config.get("qq_bot_enabled"):
             if hasattr(self, "qq_status_label"):
                 self.qq_status_label.setText("未启用")
@@ -796,27 +850,98 @@ class BilibiliMonitorApp(QMainWindow):
         self.qq_gateway_worker.stopped.connect(self.qq_gateway_thread.quit)
         self.qq_gateway_thread.start()
 
-    def notify_qq(self, dynamics):
+    def notify_qq(self, dynamics, result_prefix=None):
         if not self.config.get("qq_bot_enabled"):
+            if result_prefix:
+                self.write_log(f"{result_prefix}未发送：QQ Bot 未启用")
             return
         if not self.qq_token_cache:
+            if result_prefix:
+                self.write_log(f"{result_prefix}未发送：QQ Bot 尚未连接")
             return
         context = self.qq_reply_context
         if not can_reply(context):
-            self.write_log("QQ 未发送：请先在 QQ 中私聊机器人；回复窗口过期或次数用完后需重新发消息")
+            message = "请先在 QQ 中私聊机器人；回复窗口过期或次数用完后需重新发消息"
+            self.write_log(f"{result_prefix}未发送：{message}" if result_prefix else f"QQ 未发送：{message}")
             return
         context["sent_count"] += 1
         content = format_dynamics_message(dynamics)
         client = QQBotClient(self.qq_token_cache)
         self.start_thread(self._qq_send_worker, client, context["openid"], context["message_id"],
-                          context["sent_count"], content)
+                          context["sent_count"], content, result_prefix)
 
-    def _qq_send_worker(self, client, openid, message_id, message_sequence, content):
+    def _qq_send_worker(self, client, openid, message_id, message_sequence, content, result_prefix=None):
         try:
             client.send_passive_reply(openid, message_id, content, message_sequence)
-            self.events.put(("qq_send_result", "QQ 被动回复已发送"))
+            message = f"{result_prefix}已发送" if result_prefix else "QQ 被动回复已发送"
+            self.events.put(("qq_send_result", message))
         except Exception as error:
-            self.events.put(("qq_send_result", f"QQ 通知发送失败：{error}"))
+            message = f"{result_prefix}发送失败：{error}" if result_prefix else f"QQ 通知发送失败：{error}"
+            self.events.put(("qq_send_result", message))
+
+    def notify_email(self, dynamics, result_prefix=None):
+        if not self.config.get("email_enabled"):
+            if result_prefix:
+                self.write_log(f"{result_prefix}未发送：邮件提醒未启用")
+            return
+        self.start_thread(self._email_send_worker, dict(self.config), list(dynamics), False, result_prefix)
+
+    def _email_send_worker(self, config, dynamics=None, test=False, result_prefix=None):
+        for attempt in range(2):
+            try:
+                send_email(config, dynamics, test=test)
+                message = f"{result_prefix}已发送" if result_prefix else "邮件提醒已发送"
+                self.events.put(("email_send_result", message))
+                return
+            except Exception as error:
+                if attempt == 0:
+                    time.sleep(3)
+                    continue
+                message = f"{result_prefix}发送失败：{error}" if result_prefix else f"邮件提醒发送失败：{error}"
+                self.events.put(("email_send_result", message))
+
+    def test_email_notification(self):
+        if self.has_unsaved_settings():
+            self._report_email_test_failure("测试邮件未发送：请先保存邮件设置")
+            return
+        if not self.config.get("email_enabled"):
+            self._report_email_test_failure("测试邮件未发送：请先启用邮件提醒")
+            return
+        config = dict(self.config)
+        try:
+            validate_email_config(config)
+        except ValueError as error:
+            self._report_email_test_failure(f"测试邮件未发送：{error}")
+            return
+        self.start_thread(self._email_send_worker, config, None, True, "测试邮件")
+
+    def _report_email_test_failure(self, message):
+        self.show_settings_error(message)
+        self.write_log(message)
+
+    def test_qq_notification(self):
+        if self.has_unsaved_settings():
+            self._report_qq_test_failure("QQ 测试通知未发送：请先保存 QQ Bot 设置")
+            return
+        if not self.config.get("qq_bot_enabled"):
+            self._report_qq_test_failure("QQ 测试通知未发送：请先启用 QQ Bot")
+            return
+        if not self.qq_token_cache or not self.qq_gateway_ready:
+            self._report_qq_test_failure("QQ 测试通知未发送：QQ Bot 尚未完成 Gateway 鉴权")
+            return
+        if not can_reply(self.qq_reply_context):
+            self._report_qq_test_failure("QQ 测试通知未发送：请先在 QQ 中私聊机器人，确保回复窗口仍有效")
+            return
+        self.notify_qq([{
+            "name": "QQ Bot 测试",
+            "type": "video",
+            "title": "QQ Bot 测试动态（非真实更新）",
+            "bvid": "BV_TEST_ONLY",
+        }], result_prefix="QQ 测试通知")
+
+    def _report_qq_test_failure(self, message):
+        self.show_settings_error(message)
+        self.write_log(message)
 
     def start_login(self, force=False):
         if self.busy or self.closed:
@@ -983,7 +1108,9 @@ class BilibiliMonitorApp(QMainWindow):
             for key, value in config.items()
             if key in {"check_interval_minutes", "followed_dynamic_types", "followed_mids", "video_duration_filter",
                        "close_behavior", "sound_enabled", "sound_mode", "system_sound", "sound_files",
-                       "qq_bot_enabled", "qq_app_id", "qq_app_secret", "qq_target_openid"}
+                       "qq_bot_enabled", "qq_app_id", "qq_app_secret", "qq_target_openid",
+                       "email_enabled", "smtp_host", "smtp_port", "smtp_security", "smtp_username",
+                       "smtp_app_password", "email_recipient"}
         } | {"startup_enabled": self.saved_startup_enabled}
 
     def settings_from_ui(self):
@@ -997,6 +1124,13 @@ class BilibiliMonitorApp(QMainWindow):
             "qq_app_id": self.qq_app_id_edit.text().strip(),
             "qq_app_secret": self.qq_app_secret_edit.text().strip(),
             "qq_target_openid": self.config.get("qq_target_openid", ""),
+            "email_enabled": self.email_enabled_check.isChecked(),
+            "smtp_host": self.smtp_host_edit.text().strip(),
+            "smtp_port": self.smtp_port_spin.value(),
+            "smtp_security": self.smtp_security_combo.currentData(),
+            "smtp_username": self.smtp_username_edit.text().strip(),
+            "smtp_app_password": self.smtp_app_password_edit.text().strip(),
+            "email_recipient": self.email_recipient_edit.text().strip(),
             **self._sound_config_from_ui(),
         }
 
@@ -1043,6 +1177,12 @@ class BilibiliMonitorApp(QMainWindow):
     def persist_settings(self, candidate, show_feedback=True):
         if not self.validate_sound_names(candidate["sound_files"]):
             return False
+        if candidate.get("email_enabled"):
+            try:
+                validate_email_config(candidate)
+            except ValueError as error:
+                self.show_settings_error(str(error))
+                return False
         previous_qq_settings = tuple(
             self.config.get(key) for key in
             ("qq_bot_enabled", "qq_app_id", "qq_app_secret", "qq_target_openid")
@@ -1136,6 +1276,13 @@ class BilibiliMonitorApp(QMainWindow):
         self.refresh_sound_status()
         if not self.validate_sound_names(self.sound_files_from_ui()):
             return False
+        candidate = {**self.config, **self.settings_from_ui()}
+        if candidate.get("email_enabled"):
+            try:
+                validate_email_config(candidate)
+            except ValueError as error:
+                self.show_settings_error(str(error))
+                return False
         startup_error = None
         if show_message:
             try:
@@ -1145,7 +1292,6 @@ class BilibiliMonitorApp(QMainWindow):
                 self.saved_settings["startup_enabled"] = self.saved_startup_enabled
             except (OSError, RuntimeError) as error:
                 startup_error = f"开机自启设置失败：{error}，其他设置已保存"
-        candidate = {**self.config, **self.settings_from_ui()}
         if not self.persist_settings(candidate, show_feedback=not startup_error):
             return False
         if startup_error:
@@ -1297,8 +1443,13 @@ class BilibiliMonitorApp(QMainWindow):
                         if self.hidden:
                             self.notify_tray()
                         self.notify_qq(payload)
+                        self.notify_email(payload)
                 elif event == "qq_status":
                     self.qq_status_label.setText(payload)
+                    if payload.startswith("QQ Bot 已鉴权"):
+                        self.qq_gateway_ready = True
+                    elif any(marker in payload for marker in ("连接失败", "连接错误", "已断开")):
+                        self.qq_gateway_ready = False
                     self.write_log(payload)
                 elif event == "qq_context":
                     target = self.config.get("qq_target_openid", "")
@@ -1316,6 +1467,8 @@ class BilibiliMonitorApp(QMainWindow):
                     self.qq_reply_context = {**payload, "sent_count": 0}
                     self.write_log("已绑定 QQ 通知对象；该条私聊消息可用于 60 分钟内最多 5 次回复")
                 elif event == "qq_send_result":
+                    self.write_log(payload)
+                elif event == "email_send_result":
                     self.write_log(payload)
                 elif event == "checked":
                     self.last_check_at = payload

@@ -14,5 +14,12 @@
   "qq_bot_enabled": false,
   "qq_app_id": "",
   "qq_app_secret": "",
-  "qq_target_openid": ""
+  "qq_target_openid": "",
+  "email_enabled": false,
+  "smtp_host": "",
+  "smtp_port": 465,
+  "smtp_security": "ssl",
+  "smtp_username": "",
+  "smtp_app_password": "",
+  "email_recipient": ""
 }
